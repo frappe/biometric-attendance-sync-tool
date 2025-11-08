@@ -5,6 +5,7 @@ Python Scripts to poll your biometric attendance system _(BAS)_ for logs and syn
 
 ## Table of Contents
  - [Pre-requisites](#pre-requisites)
+ - [Installation](#installation)
  - [Usage](#usage)
     - [GUI](#gui)
     - [CLI](#cli)
@@ -19,11 +20,29 @@ Python Scripts to poll your biometric attendance system _(BAS)_ for logs and syn
 ## Pre-requisites
 * Python 3.6+
 
+## Installation
+- Clone the repository:
+  ```
+  git clone https://github.com/islammohamed20/biometric-attendance-sync-tool.git
+  cd biometric-attendance-sync-tool
+  ```
+- Create and activate a virtual environment, then install dependencies:
+  ```
+  python3 -m venv venv
+  source venv/bin/activate
+  pip install -r requirements.txt
+  ```
+- Copy the config template and edit your settings:
+  ```
+  cp local_config.py.template local_config.py
+  # ثم حرّر القيم داخل local_config.py وفق بيئتك
+  ```
+- Optional: build GUI executable (see section below).
 
 ## Usage
 There's two ways you can use this tool. If accessing the CLI is a bit of a pain for you, the GUI has a simple form to guide you through the process.
 
-Under [/releases](https://github.com/frappe/biometric-attendance-sync-tool/releases), for a particular release download the `biometric-attendance-sync-tool-[version]-[distribution].zip` and unzip it's contents. Now from the location of the unzipped files, you can go ahead with the CLI or GUI method.
+Under [/releases](https://github.com/islammohamed20/biometric-attendance-sync-tool/releases), for a particular release download the `biometric-attendance-sync-tool-[version]-[distribution].zip` and unzip it's contents. Now from the location of the unzipped files, you can go ahead with the CLI or GUI method.
 
 ### GUI
 Run the `attendance-sync` file from the folder; This should setup all it's dependencies automatically and start the GUI.
@@ -85,12 +104,18 @@ Installing as a Windows service
 
     - `ERPNEXT_URL`: The web address at which you would access your ERPNext. eg:`'https://yourcompany.erpnext.com'`, `'https://erp.yourcompany.com'`
     - `ERPNEXT_VERSION`: The base version of your ERPNext app. eg: 12, 13, 14
+      - If unset, the tool auto-tries `hrms` first then `erpnext` for API method path.
   - This script's operational configs:
     - `PULL_FREQUENCY`: The time in minutes after which a pull for punches from the biometric device and push to ERPNext is attempted again.
     - `LOGS_DIRECTORY`: The Directory in which the logs related to this script's whereabouts are stored.
       > Hint: For most cases you can leave the above two keys unchanged.
     - `IMPORT_START_DATE`: The date after which the punches are pushed to ERPNext. Expected Format: `YYYYMMDD`.
       > For some cases you would have a lot of old punches in the biometric device. But, you would want to only import punches after certain date. You could set this key appropriately. Also, you can leave this as `None` if this case does not apply to you.
+    - `DEVICE_FILTER_START_DATE` / `DEVICE_FILTER_END_DATE`: Optional `YYYY-MM-DD` bounds to filter device logs before sync.
+      > If unset, no date-based filter is applied to device logs.
+    - `RESOURCE_FALLBACK_ENABLED`: If `True`, the tool will attempt creating `Employee Checkin` via Resource API when method path fails.
+      > Optional advanced setting; requires correct field mapping.
+    - `RESOURCE_EMPLOYEE_FIELD` / `RESOURCE_TIME_FIELD`: Field names for Resource fallback (defaults: `employee`, `time`).
 
 > TODO: fill this section with more info to help Non-Technical Individuals.
 

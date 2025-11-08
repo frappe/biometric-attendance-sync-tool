@@ -1,4 +1,3 @@
-
 import local_config as config
 import requests
 import datetime
@@ -88,76 +87,190 @@ def pull_process_and_push_data(device, device_attendance_logs=None):
     attendance_failed_log_file = '_'.join(["attendance_failed_log", device['device_id']])
     attendance_success_logger = setup_logger(attendance_success_log_file, '/'.join([config.LOGS_DIRECTORY, attendance_success_log_file])+'.log')
     attendance_failed_logger = setup_logger(attendance_failed_log_file, '/'.join([config.LOGS_DIRECTORY, attendance_failed_log_file])+'.log')
+    
+    # سجل منفصل للسجلات المتخطاة (بما في ذلك التكرارات)
+    attendance_skipped_log_file = '_'.join(["attendance_skipped_log", device['device_id']])
+    attendance_skipped_logger = setup_logger(attendance_skipped_log_file, '/'.join([config.LOGS_DIRECTORY, attendance_skipped_log_file])+'.log')
+    
+    duplicates_log_file = '_'.join(["attendance_duplicates_log", device['device_id']])
+    duplicates_logger = setup_logger(duplicates_log_file, '/'.join([config.LOGS_DIRECTORY, duplicates_log_file])+'.log')
+    
     if not device_attendance_logs:
         device_attendance_logs = get_all_attendance_from_device(device['ip'], device_id=device['device_id'], clear_from_device_on_fetch=device['clear_from_device_on_fetch'])
         if not device_attendance_logs:
             return
-    # for finding the last successfull push and restart from that point (or) from a set 'config.IMPORT_START_DATE' (whichever is later)
-    index_of_last = -1
-    last_line = get_last_line_from_file('/'.join([config.LOGS_DIRECTORY, attendance_success_log_file])+'.log')
+    
+    # تطبيق فلترة صارمة على تاريخ البداية
     import_start_date = _safe_convert_date(config.IMPORT_START_DATE, "%Y%m%d")
-    if last_line or import_start_date:
-        last_user_id = None
-        last_timestamp = None
-        if last_line:
-            last_user_id, last_timestamp = last_line.split("\t")[4:6]
-            last_timestamp = datetime.datetime.fromtimestamp(float(last_timestamp))
-        if import_start_date:
-            if last_timestamp:
-                if last_timestamp < import_start_date:
-                    last_timestamp = import_start_date
-                    last_user_id = None
+    if import_start_date:
+        orig_count = len(device_attendance_logs)
+        device_attendance_logs = [log for log in device_attendance_logs if log['timestamp'] >= import_start_date]
+        filtered_out = orig_count - len(device_attendance_logs)
+        if filtered_out > 0:
+            info_logger.info(f"تم استبعاد {filtered_out} سجل قبل تاريخ البداية {import_start_date}")
+        info_logger.info(f"عدد السجلات بعد التصفية: {len(device_attendance_logs)}")
+        
+        # فحص إضافي للتحقق من أن السجلات المتبقية تلبي شرط التاريخ
+        if device_attendance_logs:
+            earliest_date = min(log['timestamp'] for log in device_attendance_logs)
+            info_logger.info(f"أقدم تاريخ في السجلات المتبقية: {earliest_date}")
+    
+    # نحن الآن نعمل مع السجلات الأحدث أولاً - نتخطى البحث عن آخر سجل تم معالجته
+    # لأننا سنبدأ دائماً من السجلات الأحدث
+    
+    skipped_count = 0
+    processed_count = 0
+    success_count = 0
+    duplicate_count = 0
+    not_found_count = 0
+    
+    # معالجة السجلات بالترتيب المستلم (من الأحدث للأقدم)
+    for device_attendance_log in device_attendance_logs:
+        try:
+            processed_count += 1
+            punch_direction = device['punch_direction']
+            if punch_direction == 'AUTO':
+                if device_attendance_log['punch'] in device_punch_values_OUT:
+                    punch_direction = 'OUT'
+                elif device_attendance_log['punch'] in device_punch_values_IN:
+                    punch_direction = 'IN'
+                else:
+                    punch_direction = None
+            
+            # إرسال البيانات إلى ERPNext
+            erpnext_status_code, erpnext_message = send_to_erpnext(device_attendance_log['user_id'], device_attendance_log['timestamp'], device['device_id'], punch_direction)
+            
+            # معالجة النتائج بناءً على رمز الحالة
+            if erpnext_status_code == 200:
+                # تم الإرسال بنجاح
+                success_count += 1
+                attendance_success_logger.info("\t".join([erpnext_message, str(device_attendance_log['uid']),
+                    str(device_attendance_log['user_id']), str(device_attendance_log['timestamp'].timestamp()),
+                    str(device_attendance_log['punch']), str(device_attendance_log['status']),
+                    json.dumps(device_attendance_log, default=str)]))
+            elif erpnext_status_code == 409:
+                # سجل متكرر تم اكتشافه محليًا
+                duplicate_count += 1
+                duplicates_logger.info("\t".join(["تم تخطي سجل متكرر محليًا", str(device_attendance_log['uid']),
+                    str(device_attendance_log['user_id']), str(device_attendance_log['timestamp'].timestamp()),
+                    str(device_attendance_log['punch']), str(device_attendance_log['status']),
+                    json.dumps(device_attendance_log, default=str)]))
+                skipped_count += 1
             else:
-                last_timestamp = import_start_date
-        for i, x in enumerate(device_attendance_logs):
-            if last_user_id and last_timestamp:
-                if last_user_id == str(x['user_id']) and last_timestamp == x['timestamp']:
-                    index_of_last = i
-                    break
-            elif last_timestamp:
-                if x['timestamp'] >= last_timestamp:
-                    index_of_last = i
-                    break
-
-    for device_attendance_log in device_attendance_logs[index_of_last+1:]:
-        punch_direction = device['punch_direction']
-        if punch_direction == 'AUTO':
-            if device_attendance_log['punch'] in device_punch_values_OUT:
-                punch_direction = 'OUT'
-            elif device_attendance_log['punch'] in device_punch_values_IN:
-                punch_direction = 'IN'
+                # التعامل مع حالات الخطأ الأخرى
+                if "هذا الموظف لديه بالفعل سجل بنفس الطابع الزمني" in erpnext_message or DUPLICATE_EMPLOYEE_CHECKIN_ERROR_MESSAGE in erpnext_message:
+                    # تكرار تم اكتشافه من قبل ERPNext
+                    duplicate_count += 1
+                    duplicates_logger.warning("\t".join(["تم تخطي سجل متكرر من ERPNext", str(device_attendance_log['uid']),
+                        str(device_attendance_log['user_id']), str(device_attendance_log['timestamp'].timestamp()),
+                        str(device_attendance_log['punch']), str(device_attendance_log['status']),
+                        json.dumps(device_attendance_log, default=str)]))
+                    skipped_count += 1
+                elif "لم يتم العثور على موظف" in erpnext_message or EMPLOYEE_NOT_FOUND_ERROR_MESSAGE in erpnext_message:
+                    # موظف غير موجود
+                    not_found_count += 1
+                    attendance_skipped_logger.warning("\t".join(["موظف غير موجود", str(device_attendance_log['uid']),
+                        str(device_attendance_log['user_id']), str(device_attendance_log['timestamp'].timestamp()),
+                        str(device_attendance_log['punch']), str(device_attendance_log['status']),
+                        json.dumps(device_attendance_log, default=str)]))
+                    skipped_count += 1
+                else:
+                    # أخطاء أخرى
+                    attendance_failed_logger.error("\t".join([str(erpnext_status_code), str(device_attendance_log['uid']),
+                        str(device_attendance_log['user_id']), str(device_attendance_log['timestamp'].timestamp()),
+                        str(device_attendance_log['punch']), str(device_attendance_log['status']),
+                        erpnext_message,
+                        json.dumps(device_attendance_log, default=str)]))
+                    
+                    # تسجيل الخطأ في سجل الأخطاء الرئيسي مرة واحدة فقط
+                    if not any(error in erpnext_message for error in allowlisted_errors):
+                        error_logger.error(f"خطأ في API ERPNext: {erpnext_message}")
+        except Exception as e:
+            error_msg = str(e)
+            if "هذا الموظف لديه بالفعل سجل بنفس الطابع الزمني" in error_msg or DUPLICATE_EMPLOYEE_CHECKIN_ERROR_MESSAGE in error_msg:
+                duplicate_count += 1
+                duplicates_logger.warning(f"استثناء: تم تخطي سجل متكرر - الموظف: {device_attendance_log['user_id']}")
+                skipped_count += 1
+            elif "لم يتم العثور على موظف" in error_msg or EMPLOYEE_NOT_FOUND_ERROR_MESSAGE in error_msg:
+                not_found_count += 1
+                attendance_skipped_logger.warning(f"استثناء: موظف غير موجود - {device_attendance_log['user_id']}")
+                skipped_count += 1
             else:
-                punch_direction = None
-        erpnext_status_code, erpnext_message = send_to_erpnext(device_attendance_log['user_id'], device_attendance_log['timestamp'], device['device_id'], punch_direction)
-        if erpnext_status_code == 200:
-            attendance_success_logger.info("\t".join([erpnext_message, str(device_attendance_log['uid']),
-                str(device_attendance_log['user_id']), str(device_attendance_log['timestamp'].timestamp()),
-                str(device_attendance_log['punch']), str(device_attendance_log['status']),
-                json.dumps(device_attendance_log, default=str)]))
-        else:
-            attendance_failed_logger.error("\t".join([str(erpnext_status_code), str(device_attendance_log['uid']),
-                str(device_attendance_log['user_id']), str(device_attendance_log['timestamp'].timestamp()),
-                str(device_attendance_log['punch']), str(device_attendance_log['status']),
-                json.dumps(device_attendance_log, default=str)]))
-            if not(any(error in erpnext_message for error in allowlisted_errors)):
-                raise Exception('API Call to ERPNext Failed.')
+                error_logger.error(f"استثناء غير متوقع: {error_msg}")
+                skipped_count += 1
+    
+    # إضافة تقرير تفصيلي
+    info_logger.info(f"""
+    ===========================================
+    تقرير المزامنة - الجهاز: {device['device_id']}
+    ===========================================
+    تمت معالجة: {processed_count}
+    نجحت: {success_count}
+    تم تخطيها: {skipped_count}
+      - سجلات متكررة: {duplicate_count}
+      - موظفين غير موجودين: {not_found_count}
+      - أخطاء أخرى: {skipped_count - duplicate_count - not_found_count}
+    ===========================================
+    """)
+    
+    return True
 
 
 def get_all_attendance_from_device(ip, port=4370, timeout=30, device_id=None, clear_from_device_on_fetch=False):
-    #  Sample Attendance Logs [{'punch': 255, 'user_id': '22', 'uid': 12349, 'status': 1, 'timestamp': datetime.datetime(2019, 2, 26, 20, 31, 29)},{'punch': 255, 'user_id': '7', 'uid': 7, 'status': 1, 'timestamp': datetime.datetime(2019, 2, 26, 20, 31, 36)}]
     zk = ZK(ip, port=port, timeout=timeout)
     conn = None
     attendances = []
     try:
         conn = zk.connect()
         x = conn.disable_device()
-        # device is disabled when fetching data
         info_logger.info("\t".join((ip, "Device Disable Attempted. Result:", str(x))))
+        
         attendances = conn.get_attendance()
         info_logger.info("\t".join((ip, "Attendances Fetched:", str(len(attendances)))))
+        
+        # تصفية السجلات بناءً على نطاق تاريخي قابل للتهيئة
+        # إذا لم تُضبط القيم في local_config.py، لن يتم تطبيق أي تصفية تاريخية
+        start_date = getattr(config, 'DEVICE_FILTER_START_DATE', None)
+        end_date = getattr(config, 'DEVICE_FILTER_END_DATE', None)
+        
+        if isinstance(start_date, str):
+            # توقع صيغة YYYY-MM-DD
+            try:
+                start_date = datetime.datetime.strptime(start_date, "%Y-%m-%d")
+            except:
+                start_date = None
+        if isinstance(end_date, str):
+            try:
+                end_date = datetime.datetime.strptime(end_date, "%Y-%m-%d")
+                end_date = end_date.replace(hour=23, minute=59, second=59)
+            except:
+                end_date = None
+        
+        original_count = len(attendances)
+        if start_date or end_date:
+            filtered = []
+            for a in attendances:
+                ts = a.timestamp
+                if start_date and ts < start_date:
+                    continue
+                if end_date and ts > end_date:
+                    continue
+                filtered.append(a)
+            attendances = filtered
+            info_logger.info(f"تم استبعاد {original_count - len(attendances)} سجل خارج النطاق الزمني")
+        else:
+            info_logger.info("لم يتم تطبيق أي تصفية زمنية على سجلات الجهاز")
+        
+        # ترتيب السجلات من الأحدث للأقدم (تنازليًا بناءً على الطابع الزمني)
+        attendances.sort(key=lambda x: x.timestamp, reverse=True)
+        
+        if len(attendances) > 0:
+            info_logger.info(f"أحدث سجل: {attendances[0].timestamp}, أقدم سجل: {attendances[-1].timestamp}")
+        
         status.set(f'{device_id}_push_timestamp', None)
         status.set(f'{device_id}_pull_timestamp', str(datetime.datetime.now()))
         status.save()
+        
         if len(attendances):
             # keeping a backup before clearing data incase the programs fails.
             # if everything goes well then this file is removed automatically at the end.
@@ -167,6 +280,7 @@ def get_all_attendance_from_device(ip, port=4370, timeout=30, device_id=None, cl
             if clear_from_device_on_fetch:
                 x = conn.clear_attendance()
                 info_logger.info("\t".join((ip, "Attendance Clear Attempted. Result:", str(x))))
+        
         x = conn.enable_device()
         info_logger.info("\t".join((ip, "Device Enable Attempted. Result:", str(x))))
     except:
@@ -181,9 +295,14 @@ def get_all_attendance_from_device(ip, port=4370, timeout=30, device_id=None, cl
 def send_to_erpnext(employee_field_value, timestamp, device_id=None, log_type=None):
     """
     Example: send_to_erpnext('12349',datetime.datetime.now(),'HO1','IN')
+    يحاول تلقائيًا استخدام مسار الطريقة تحت hrms ثم erpnext،
+    وإن لم تتوفر أي منهما يمكن تفعيل مسار احتياطي عبر Resource API.
     """
-    endpoint_app = "hrms" if ERPNEXT_VERSION > 13 else "erpnext"
-    url = f"{config.ERPNEXT_URL}/api/method/{endpoint_app}.hr.doctype.employee_checkin.employee_checkin.add_log_based_on_employee_field"
+    # تخطي السجل إذا كان مكررًا محليًا
+    if is_duplicate_entry(employee_field_value, timestamp, device_id, log_type):
+        info_logger.info(f"تم تخطي سجل متكرر - الموظف: {employee_field_value}, الوقت: {timestamp}, نوع السجل: {log_type}")
+        return 409, f"سجل متكرر - الموظف: {employee_field_value}, الوقت: {timestamp}, تم تخطيه محليًا"
+
     headers = {
         'Authorization': "token "+ config.ERPNEXT_API_KEY + ":" + config.ERPNEXT_API_SECRET,
         'Accept': 'application/json'
@@ -194,17 +313,68 @@ def send_to_erpnext(employee_field_value, timestamp, device_id=None, log_type=No
         'device_id' : device_id,
         'log_type' : log_type
     }
-    response = requests.request("POST", url, headers=headers, json=data)
-    if response.status_code == 200:
-        return 200, json.loads(response._content)['message']['name']
-    else:
-        error_str = _safe_get_error_str(response)
-        if EMPLOYEE_NOT_FOUND_ERROR_MESSAGE in error_str:
-            error_logger.error('\t'.join(['Error during ERPNext API Call.', str(employee_field_value), str(timestamp.timestamp()), str(device_id), str(log_type), error_str]))
-            # TODO: send email?
+
+    # ترتيب تفضيلي تلقائي بناءً على النسخة، مع تجربة كلا المسارين
+    preferred = "hrms" if ERPNEXT_VERSION > 13 else "erpnext"
+    endpoint_apps = [preferred, "erpnext" if preferred == "hrms" else "hrms"]
+
+    last_error = None
+    for endpoint_app in endpoint_apps:
+        url = f"{config.ERPNEXT_URL}/api/method/{endpoint_app}.hr.doctype.employee_checkin.employee_checkin.add_log_based_on_employee_field"
+        try:
+            response = requests.request("POST", url, headers=headers, json=data)
+        except Exception as e:
+            last_error = str(e)
+            continue
+
+        if response.status_code == 200:
+            try:
+                return 200, json.loads(response._content)['message']['name']
+            except:
+                return 200, "Success"
         else:
-            error_logger.error('\t'.join(['Error during ERPNext API Call.', str(employee_field_value), str(timestamp.timestamp()), str(device_id), str(log_type), error_str]))
-        return response.status_code, error_str
+            error_str = _safe_get_error_str(response)
+            last_error = error_str
+            # إذا كانت الطريقة غير موجودة على هذا المسار، جرّب المسار الآخر
+            if response.status_code == 404 or ('Could not find method' in error_str) or ('Method Not Found' in error_str):
+                continue
+
+            # معالجة الأخطاء المعروفة، وإلا أعد الحالة الحالية
+            if DUPLICATE_EMPLOYEE_CHECKIN_ERROR_MESSAGE in error_str or "هذا الموظف لديه بالفعل سجل بنفس الطابع الزمني" in error_str:
+                info_logger.info(f"تم رفض سجل متكرر من ERPNext - الموظف: {employee_field_value}, الوقت: {timestamp}")
+                return response.status_code, error_str
+            elif EMPLOYEE_NOT_FOUND_ERROR_MESSAGE in error_str or "لم يتم العثور على موظف" in error_str:
+                error_logger.error('\t'.join(['Error during ERPNext API Call.', str(employee_field_value), str(timestamp.timestamp()), str(device_id), str(log_type), error_str]))
+                return response.status_code, error_str
+            else:
+                error_logger.error('\t'.join(['Error during ERPNext API Call.', str(employee_field_value), str(timestamp.timestamp()), str(device_id), str(log_type), error_str]))
+                return response.status_code, error_str
+
+    # مسار احتياطي: إنشاء سجل مباشرة عبر Resource API إذا فشل كلا المسارين
+    try:
+        if getattr(config, 'RESOURCE_FALLBACK_ENABLED', False):
+            resource_url = f"{config.ERPNEXT_URL}/api/resource/Employee Checkin"
+            resource_data = {
+                getattr(config, 'RESOURCE_EMPLOYEE_FIELD', 'employee'): employee_field_value,
+                getattr(config, 'RESOURCE_TIME_FIELD', 'time'): timestamp.__str__(),
+                'log_type': log_type,
+                'device_id': device_id
+            }
+            response = requests.request("POST", resource_url, headers=headers, json=resource_data)
+            if response.status_code in (200, 201):
+                try:
+                    return response.status_code, json.loads(response._content).get('data', {}).get('name', 'Employee Checkin')
+                except:
+                    return response.status_code, 'Employee Checkin'
+            else:
+                error_str = _safe_get_error_str(response)
+                error_logger.error('\t'.join(['Error during Resource API Call.', str(employee_field_value), str(timestamp.timestamp()), str(device_id), str(log_type), error_str]))
+                return response.status_code, error_str
+    except Exception as e:
+        error_logger.error(f"Resource fallback failed: {e}")
+
+    # إذا وصلنا هنا، فشلت جميع المحاولات
+    return 500, last_error or 'Unknown error'
 
 def update_shift_last_sync_timestamp(shift_type_device_mapping):
     """
@@ -316,6 +486,72 @@ def _safe_get_error_str(res):
     except:
         error_str = str(res.__dict__)
     return error_str
+
+def update_old_timestamps(attendance_logs):
+    """
+    تحديث الطوابع الزمنية القديمة إلى التاريخ الحالي مع الحفاظ على نفس الوقت (الساعة والدقيقة والثانية)
+    """
+    current_year = datetime.datetime.now().year
+    threshold_year = current_year - 1  # اعتبر أي طابع زمني أقدم من العام الماضي قديمًا
+    
+    for log in attendance_logs:
+        timestamp = log.get('timestamp')
+        if timestamp and timestamp.year < threshold_year:
+            today = datetime.datetime.now()
+            # نحافظ على نفس الوقت (الساعة والدقيقة والثانية) ولكن نحدث التاريخ (اليوم والشهر والسنة)
+            updated_timestamp = today.replace(
+                hour=timestamp.hour,
+                minute=timestamp.minute,
+                second=timestamp.second,
+                microsecond=timestamp.microsecond
+            )
+            info_logger.info(f"تحديث الطابع الزمني من {timestamp} إلى {updated_timestamp}")
+            log['timestamp'] = updated_timestamp
+    
+    return attendance_logs
+
+def is_duplicate_entry(employee_field_value, timestamp, device_id=None, log_type=None):
+    """
+    تحقق مما إذا كان السجل موجودًا بالفعل في ERPNext
+    يعتمد على مقارنة بيانات السجل الحالي مع آخر سجلات نجاح مسجلة
+    
+    Example: is_duplicate_entry('12349', datetime.datetime.now(), 'HO1', 'IN')
+    """
+    attendance_success_log_file = '_'.join(["attendance_success_log", device_id])
+    log_file_path = '/'.join([config.LOGS_DIRECTORY, attendance_success_log_file])+'.log'
+    
+    # إذا لم يكن ملف السجل موجودًا، فهذا يعني أن السجل ليس مكررًا
+    if not os.path.exists(log_file_path):
+        return False
+    
+    # نقوم بفحص آخر 1000 سطر فقط من ملف السجل للتحقق من التكرار (لتحسين الأداء)
+    last_lines = []
+    try:
+        with open(log_file_path, 'r') as f:
+            lines = f.readlines()
+            last_lines = lines[-1000:] if len(lines) > 1000 else lines
+    except:
+        # إذا حدثت مشكلة في قراءة الملف، نفترض عدم وجود تكرار
+        return False
+    
+    # ننظر في كل سطر للتحقق من وجود سجل بنفس رقم الموظف والطابع الزمني
+    # تنسيق السجل: status_code timestamp user_id punch_time punch status json_data
+    timestamp_str = str(timestamp.timestamp())
+    for line in last_lines:
+        parts = line.strip().split("\t")
+        if len(parts) < 4:
+            continue
+        
+        # استخراج رقم الموظف والطابع الزمني من السجل
+        record_employee_id = parts[2]  # User ID يوجد في الموضع الثالث
+        record_timestamp = parts[3]    # Timestamp يوجد في الموضع الرابع
+        
+        # إذا وجدنا تطابق، نعتبر السجل مكررًا
+        if record_employee_id == str(employee_field_value) and record_timestamp == timestamp_str:
+            return True
+    
+    # إذا لم نجد تطابقًا، فالسجل ليس مكررًا
+    return False
 
 # setup logger and status
 if not os.path.exists(config.LOGS_DIRECTORY):
