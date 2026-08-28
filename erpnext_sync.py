@@ -339,6 +339,9 @@ def infinite_loop(sleep_time=15):
         try:
             main()
             time.sleep(sleep_time)
+        except KeyboardInterrupt:
+            print("Stopped by user.")
+            break
         except BaseException as e:
             print(e)
 
